@@ -407,6 +407,9 @@ jobs:
           export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL="C"
 
+          VSETUP="$SRC_DIR/${{ needs.generate-tree.outputs.device_path }}/vendorsetup.sh"
+          [ -f "$VSETUP" ] && source "$VSETUP"
+
           if [ "$FLAVOR" = "aera" ]; then
             export AERA_MAINTAINER="$MAINTAINER"
             export AERA_AB_DEVICE="$AB_DEVICE"
@@ -518,7 +521,7 @@ jobs:
 
           OUT_PROD="$SRC_DIR/out/target/product/$CODENAME"
           mkdir -p "$HOME/forge_release"
-          find "$OUT_PROD" -maxdepth 1 -type f \( -name '*.img' -o -name '*AERA*.zip' -o -name '*OrangeFox*.zip' -o -name '*PBRP*.zip' \) \
+          find "$OUT_PROD" -maxdepth 1 -type f \( -name '*.img' -o -name '*.img.tar' -o -name '*AERA*.zip' -o -name '*OrangeFox*.zip' -o -name '*PBRP*.zip' \) \
             -exec cp -v {} "$HOME/forge_release/" \;
 
           # Safe vendor_boot v4 fragment repack: replace ONLY vendor_ramdisk/recovery.cpio in stock vendor_boot.img
@@ -623,6 +626,7 @@ jobs:
           prerelease: true
           files: |
             ~/forge_release/*.img
+            ~/forge_release/*.tar
             ~/forge_release/*.zip
             ~/forge_release/*.cpio
             ~/forge_release/FORGE_REPORT.md

@@ -622,6 +622,235 @@ class TestForgeGenerators(unittest.TestCase):
                 extract_dump_archive(html_file, tmp_path / "ext_html")
             self.assertIn("HTML", str(ctx2.exception))
 
+    def test_recovery_bootmode0_samsung_boot_v2_aera(self) -> None:
+        import gzip
+
+        def _make_cpio_entry(name: str, data: bytes, mode: int = 0o100644) -> bytes:
+            name_b = name.encode("utf-8") + b"\x00"
+            hdr = (
+                "070701"
+                + f"{0:08x}"
+                + f"{mode:08x}"
+                + f"{0:08x}"
+                + f"{0:08x}"
+                + f"{1:08x}"
+                + f"{0:08x}"
+                + f"{len(data):08x}"
+                + f"{0:08x}"
+                + f"{0:08x}"
+                + f"{0:08x}"
+                + f"{0:08x}"
+                + f"{len(name_b):08x}"
+                + f"{0:08x}"
+            ).encode("ascii")
+            chunk = hdr + name_b
+            pad1 = (4 - (len(chunk) % 4)) % 4
+            chunk += b"\x00" * pad1
+            chunk += data
+            pad2 = (4 - (len(data) % 4)) % 4
+            chunk += b"\x00" * pad2
+            return chunk
+
+        def _align_up(val: int, page: int) -> int:
+            return ((val + page - 1) // page) * page
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dump_zip = tmp_path / "recovery_dump_tabs8test.zip"
+            out_dir = tmp_path / "out"
+            meta_file = tmp_path / "meta.json"
+
+            # Build gzipped fake kernel, cpio ramdisk, recovery_dtbo, dtb into ANDROID! v2 recovery.img
+            page_size = 4096
+            kernel_gz = gzip.compress(b"FAKE_ARM64_KERNEL_IMAGE")
+            cpio_raw = (
+                _make_cpio_entry("lib/modules/foo_touch.ko", b"\x7fELFfake_touch")
+                + _make_cpio_entry("lib/modules/modules.load.recovery", b"foo_touch.ko\n")
+                + _make_cpio_entry("vendor/firmware_mnt/image/tsp/fw.bin", b"FWBIN")
+                + _make_cpio_entry(
+                    "init.recovery.qcom.rc",
+                    b"on init\n"
+                    b"    write /sys/class/backlight/panel0-backlight/brightness 200\n"
+                    b"on fs\n"
+                    b"    symlink /dev/block/platform/soc/1d84000.ufshc /dev/block/bootdevice\n",
+                )
+                + _make_cpio_entry("init.recovery.service.rc", b"service recovery /system/bin/recovery\n")
+                + _make_cpio_entry("init.recovery.usb.rc", b"on boot\n    write /sys/class/android_usb/android0/enable 0\n")
+                + _make_cpio_entry("TRAILER!!!", b"", mode=0)
+            )
+            ramdisk_gz = gzip.compress(cpio_raw)
+            rec_dtbo = b"DTBO" + b"\x11" * 100
+            dtb = b"\xd0\x0d\xfe\xed" + b"\x22" * 100
+
+            k_off = page_size
+            r_off = k_off + _align_up(len(kernel_gz), page_size)
+            dtbo_off = r_off + _align_up(len(ramdisk_gz), page_size)
+            dtb_off = dtbo_off + _align_up(len(rec_dtbo), page_size)
+
+            hdr = bytearray(page_size)
+            hdr[0:8] = b"ANDROID!"
+            struct.pack_into(
+                "<10I",
+                hdr,
+                8,
+                len(kernel_gz),
+                0x00008000,
+                len(ramdisk_gz),
+                0x02000000,
+                0,
+                0,
+                0x01E00000,
+                page_size,
+                2,
+                0x2000063C,
+            )
+            hdr[48 : 48 + len(b"SRPUI09A009")] = b"SRPUI09A009"
+            cmd = b"androidboot.hardware=qcom androidboot.usbcontroller=a600000.dwc3"
+            hdr[64 : 64 + len(cmd)] = cmd
+            struct.pack_into("<IQI", hdr, 1632, len(rec_dtbo), dtbo_off, 1660)
+            struct.pack_into("<IQ", hdr, 1648, len(dtb), 0x01F00000)
+
+            rec_img = bytearray(hdr)
+            rec_img += kernel_gz + b"\x00" * (_align_up(len(kernel_gz), page_size) - len(kernel_gz))
+            rec_img += ramdisk_gz + b"\x00" * (_align_up(len(ramdisk_gz), page_size) - len(ramdisk_gz))
+            rec_img += rec_dtbo + b"\x00" * (_align_up(len(rec_dtbo), page_size) - len(rec_dtbo))
+            rec_img += dtb + b"\x00" * (_align_up(len(dtb), page_size) - len(dtb))
+
+            manifest = {
+                "schema_version": 1,
+                "mode": "recovery",
+                "device": {
+                    "codename": "tabs8test",
+                    "vendor": "samsung",
+                    "brand": "samsung",
+                    "model": "SM-X700",
+                    "android_version": "37",
+                    "sdk_version": "36",
+                    "first_api_level": "10000",
+                    "arch": "arm64-v8a",
+                    "platform": "taro",
+                    "kernel_version": "5.10.226-android12-9-test",
+                    "is_gki": True,
+                },
+                "layout": {
+                    "is_ab": False,
+                    "virtual_ab": False,
+                    "slot_suffix": "",
+                    "dynamic_partitions": True,
+                    "recovery_type": "recovery (+ vendor_boot)",
+                    "primary_image": "recovery.img",
+                },
+            }
+            partitions = {
+                "by_name_dir": "/dev/block/by-name",
+                "slot_suffix": "",
+                "is_ab": False,
+                "virtual_ab": False,
+                "dynamic_partitions": True,
+                "partitions": {
+                    "boot": 100663296,
+                    "recovery": 104857600,
+                    "super": 11140071424,
+                    "metadata": 33554432,
+                },
+                "mapper": {"system": 3710697472, "vendor": 1728143360, "vendor_dlkm": 66134016},
+            }
+            getprop = (
+                "[ro.product.vendor.device]: [tabs8test]\n"
+                "[ro.product.vendor.manufacturer]: [samsung]\n"
+                "[ro.product.build.version.release]: [16]\n"
+                "[ro.hardware]: [qcom]\n"
+                "[ro.boot.usbcontroller]: [a600000.dwc3]\n"
+                "[ro.product.first_api_level]: [10000]\n"
+            )
+            multi_fstab = (
+                "system /system f2fs ro wait,logical,first_stage_mount\n"
+                "system /system ext4 ro wait,logical,first_stage_mount\n"
+                "system /system erofs ro wait,logical,first_stage_mount\n"
+                "vendor /vendor f2fs ro wait,logical,first_stage_mount\n"
+                "vendor /vendor ext4 ro wait,logical,first_stage_mount\n"
+                "vendor /vendor erofs ro wait,logical,first_stage_mount\n"
+            )
+            display = (
+                "drm_mode=1600x2560x120xvidNS\n"
+                "backlight_path=/sys/class/backlight/panel/brightness\n"
+                "max_brightness=0\n"
+            )
+            with zipfile.ZipFile(dump_zip, "w") as zf:
+                zf.writestr("manifest.json", json.dumps(manifest))
+                zf.writestr("partitions.json", json.dumps(partitions))
+                zf.writestr("props/getprop.txt", getprop)
+                zf.writestr("fstab/system__etc__recovery.fstab", multi_fstab)
+                zf.writestr("system_info/display.txt", display)
+                zf.writestr("images/recovery.img", bytes(rec_img))
+
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(GEN_DIR / "build_recovery_dt.py"),
+                    "--dump",
+                    str(dump_zip),
+                    "--output-dir",
+                    str(out_dir),
+                    "--recovery-flavor",
+                    "aera",
+                    "--maintainer",
+                    "Tester",
+                    "--meta-out",
+                    str(meta_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("Recovery device tree ready", res.stdout)
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["ab_device"], "0")
+            self.assertEqual(meta["virtual_ab"], "0")
+            self.assertEqual(meta["android_version"], "16")
+            self.assertEqual(meta["gki_modules_count"], "1")
+            self.assertEqual(meta["used_twrpdtgen"], "false")
+
+            dt = out_dir / "device" / "samsung" / "tabs8test"
+            self.assertTrue((dt / "Android.bp").is_file())
+            self.assertTrue((dt / "prebuilt" / "Image.gz").is_file())
+            self.assertTrue((dt / "prebuilt" / "dtb" / "dtb.dtb").is_file())
+            self.assertTrue((dt / "prebuilt" / "recovery_dtbo").is_file())
+            self.assertTrue((dt / "recovery" / "root" / "lib" / "modules" / "foo_touch.ko").is_file())
+            self.assertTrue((dt / "recovery" / "root" / "vendor" / "firmware_mnt" / "image" / "tsp" / "fw.bin").is_file())
+            self.assertFalse((dt / "recovery" / "root" / "init.recovery.service.rc").exists())
+            self.assertFalse((dt / "recovery" / "root" / "vendor" / "lib" / "modules" / "foo_touch.ko").exists())
+
+            dev_mk = (dt / "device.mk").read_text(encoding="utf-8")
+            self.assertIn("PRODUCT_SHIPPING_API_LEVEL := 31", dev_mk)
+
+            twrp_mk = (dt / "twrp_tabs8test.mk").read_text(encoding="utf-8")
+            self.assertNotIn("virtual_ab_ota/compression.mk", twrp_mk)
+
+            bc = (dt / "BoardConfig.mk").read_text(encoding="utf-8")
+            self.assertIn("BOARD_BOOT_HEADER_VERSION := 2", bc)
+            self.assertIn("BOARD_KERNEL_IMAGE_NAME := Image.gz", bc)
+            self.assertIn("--board SRPUI09A009", bc)
+            self.assertIn("BOARD_INCLUDE_DTB_IN_BOOTIMG := true", bc)
+            self.assertIn("BOARD_INCLUDE_RECOVERY_DTBO := true", bc)
+            self.assertIn('AERA_BRIGHTNESS_PATH := "/sys/class/backlight/panel0-backlight/brightness"', bc)
+            self.assertIn("AERA_MAX_BRIGHTNESS := 600", bc)
+            self.assertNotIn("AERA_MAX_BRIGHTNESS := 0", bc)
+            self.assertNotIn("AERA_LOAD_VENDOR_MODULES :=", bc)
+            self.assertIn("TW_HAS_DOWNLOAD_MODE := true", bc)
+
+            qcom_rc = (dt / "recovery" / "root" / "init.recovery.qcom.rc").read_text(encoding="utf-8")
+            self.assertIn("import /init.recovery.tabs8test.rc", qcom_rc)
+            self.assertIn("/dev/block/platform/soc/1d84000.ufshc", qcom_rc)
+
+            fstab = (dt / "recovery" / "root" / "system" / "etc" / "recovery.fstab").read_text(encoding="utf-8")
+            for mp in ("/system", "/vendor"):
+                for fst in ("f2fs", "ext4", "erofs"):
+                    self.assertRegex(fstab, rf"{mp}\s+{fst}\s+")
+
+            hal_sh = (dt / "recovery" / "root" / "system" / "bin" / "aera_vendor_hal_init.sh").read_text(encoding="utf-8")
+            self.assertIn("vendor vendor_a", hal_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

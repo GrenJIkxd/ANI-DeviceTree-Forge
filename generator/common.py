@@ -270,6 +270,16 @@ def resolve_device_identity(
     android_ver = m_dev.get("android_version") or _first_prop(
         props, ["ro.build.version.release", "ro.system.build.version.release"], "14"
     )
+    if android_ver.isdigit() and int(android_ver) > 25:
+        android_ver = _first_prop(
+            props,
+            [
+                "ro.product.build.version.release",
+                "ro.build.version.release_or_codename",
+                "ro.vendor.build.version.release",
+            ],
+            android_ver,
+        )
     sdk_ver = m_dev.get("sdk_version") or _first_prop(
         props, ["ro.build.version.sdk", "ro.system.build.version.sdk"], "34"
     )
@@ -293,6 +303,17 @@ def resolve_device_identity(
         props, ["ro.product.board", "ro.bootloader", "ro.board.platform"], platform
     )
     kernel_ver = m_dev.get("kernel_version") or "unknown"
+    if first_api_level <= 0 or first_api_level >= 100:
+        gki_src = kernel_ver if kernel_ver != "unknown" else props.get("ro.orangefox.kernel", "")
+        m_gki = re.search(r"android(\d+)", gki_src, re.IGNORECASE)
+        if m_gki:
+            av = int(m_gki.group(1))
+            gki_api_map = {12: 31, 13: 33, 14: 34, 15: 35, 16: 36}
+            first_api_level = gki_api_map.get(av, 20 + av if av >= 17 else 31)
+        elif sdk_ver.isdigit() and 21 <= int(sdk_ver) < 100:
+            first_api_level = int(sdk_ver)
+        else:
+            first_api_level = 31
     is_gki = bool(m_dev.get("is_gki", False))
     if not is_gki and re.search(r"android(1[2-9]|2\d)|gki", kernel_ver, re.IGNORECASE):
         is_gki = True
@@ -377,7 +398,12 @@ def parse_display_info(dump_dir: Path) -> DisplayInfo:
 
     m_max = re.search(r"^max_brightness=(\d+)$", text, re.MULTILINE)
     if m_max:
-        info.max_brightness = int(m_max.group(1))
+        parsed_max = int(m_max.group(1))
+        if parsed_max > 0:
+            info.max_brightness = parsed_max
+        else:
+            info.backlight_path = ""
+            info.max_brightness = 255
 
     return info
 

@@ -18,12 +18,14 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import lzma
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +37,7 @@ from common import (  # noqa: E402
     DisplayInfo,
     FstabEntry,
     PartitionLayout,
+    _is_within_directory,
     extract_dump_archive,
     load_manifest,
     parse_display_info,
@@ -58,6 +61,25 @@ class VendorBootHeader:
     bootconfig_size: int = 0
     dtb_bytes: bytes = b""
     bootconfig_bytes: bytes = b""
+
+
+@dataclass
+class AndroidBootHeader:
+    header_version: int = 2
+    page_size: int = 4096
+    base: int = 0
+    kernel_offset: int = 0x00008000
+    ramdisk_offset: int = 0x01000000
+    second_offset: int = 0x00000000
+    tags_offset: int = 0x00000100
+    dtb_offset: int = 0
+    board_name: str = ""
+    cmdline: str = ""
+    kernel_image_name: str = "Image"
+    kernel_bytes: bytes = b""
+    ramdisk_bytes: bytes = b""
+    recovery_dtbo_bytes: bytes = b""
+    dtb_bytes: bytes = b""
 
 
 def _align_up(val: int, page: int) -> int:
@@ -229,6 +251,269 @@ def extract_first_stage_modules(vkb_path: Optional[Path]) -> Set[str]:
     return mods
 
 
+def _decompress_ramdisk(buf: bytes) -> bytes:
+    """Decompress gzip (concatenated-safe), lz4_legacy, lzma/xz, or raw newc cpio ramdisk."""
+    if not buf:
+        return b""
+    if buf[:6] in (b"070701", b"070702"):
+        return buf
+    if buf[:4] == b"\x02\x21\x4c\x18":
+        return _decompress_lz4_legacy(buf)
+    if buf[:2] == b"\x1f\x8b":
+        out = bytearray()
+        pos = 0
+        while pos < len(buf) and buf[pos : pos + 2] == b"\x1f\x8b":
+            try:
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                out.extend(d.decompress(buf[pos:]))
+                if not d.unused_data:
+                    break
+                consumed = len(buf[pos:]) - len(d.unused_data)
+                if consumed <= 0:
+                    break
+                pos += consumed
+            except zlib.error:
+                break
+        return bytes(out)
+    if buf[:6] == b"\xfd7zXZ\x00" or buf[:3] == b"\x5d\x00\x00":
+        try:
+            return lzma.decompress(buf)
+        except lzma.LZMAError:
+            return b""
+    return b""
+
+
+def parse_android_boot_image(img_path: Optional[Path]) -> Optional[AndroidBootHeader]:
+    """Pure-Python parser for Android boot/recovery images (ANDROID! header v0-v4)."""
+    if img_path is None or not img_path.is_file():
+        return None
+    try:
+        data = img_path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 2048 or data[:8] != b"ANDROID!":
+        return None
+
+    hv_cand = struct.unpack_from("<I", data, 40)[0]
+    if hv_cand in (3, 4) and len(data) >= 4096:
+        ksz, rsz, _osv, _hdr_sz = struct.unpack_from("<4I", data, 8)
+        page_size = 4096
+        cmdline = data[44 : 44 + 1536].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+        kernel_bytes = data[page_size : page_size + ksz] if ksz > 0 and page_size + ksz <= len(data) else b""
+        roff = page_size + _align_up(ksz, page_size)
+        ramdisk_bytes = data[roff : roff + rsz] if rsz > 0 and roff + rsz <= len(data) else b""
+        kname = "Image.gz" if kernel_bytes[:2] == b"\x1f\x8b" else "Image"
+        return AndroidBootHeader(
+            header_version=hv_cand,
+            page_size=page_size,
+            cmdline=cmdline,
+            kernel_image_name=kname,
+            kernel_bytes=kernel_bytes,
+            ramdisk_bytes=ramdisk_bytes,
+        )
+
+    if hv_cand in (0, 1, 2):
+        ksz, kaddr, rsz, raddr, ssz, saddr, taddr, page_size, hv, _osv = struct.unpack_from("<10I", data, 8)
+        if page_size not in (2048, 4096, 8192, 16384):
+            page_size = 4096
+        board_name = data[48:64].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+        cmd1 = data[64:576].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        cmd2 = data[608:1632].split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        cmdline = (cmd1 + cmd2).strip()
+        base = kaddr - 0x00008000 if kaddr >= 0x00008000 and (kaddr & 0xFFFF) == 0x8000 else 0
+        kernel_offset = kaddr - base
+        ramdisk_offset = raddr - base
+        second_offset = (saddr - base) if saddr >= base else 0
+        tags_offset = taddr - base
+
+        kernel_bytes = data[page_size : page_size + ksz] if ksz > 0 and page_size + ksz <= len(data) else b""
+        roff = page_size + _align_up(ksz, page_size)
+        ramdisk_bytes = data[roff : roff + rsz] if rsz > 0 and roff + rsz <= len(data) else b""
+
+        rec_dtbo_sz = 0
+        recovery_dtbo_bytes = b""
+        if hv >= 1 and len(data) >= 1648:
+            rec_dtbo_sz, rec_dtbo_off, _ = struct.unpack_from("<IQI", data, 1632)
+            if rec_dtbo_sz > 0 and rec_dtbo_off + rec_dtbo_sz <= len(data):
+                recovery_dtbo_bytes = data[rec_dtbo_off : rec_dtbo_off + rec_dtbo_sz]
+
+        dtb_bytes = b""
+        dtb_offset = 0
+        if hv == 2 and len(data) >= 1660:
+            dtb_sz, dtb_addr = struct.unpack_from("<IQ", data, 1648)
+            dtb_offset = (dtb_addr - base) if dtb_addr >= base else dtb_addr
+            dtb_file_off = (
+                roff
+                + _align_up(rsz, page_size)
+                + _align_up(ssz, page_size)
+                + _align_up(rec_dtbo_sz, page_size)
+            )
+            if dtb_sz > 0 and dtb_file_off + dtb_sz <= len(data):
+                dtb_bytes = data[dtb_file_off : dtb_file_off + dtb_sz]
+
+        kname = "Image.gz" if kernel_bytes[:2] == b"\x1f\x8b" else "Image"
+        return AndroidBootHeader(
+            header_version=hv,
+            page_size=page_size,
+            base=base,
+            kernel_offset=kernel_offset,
+            ramdisk_offset=ramdisk_offset,
+            second_offset=second_offset,
+            tags_offset=tags_offset,
+            dtb_offset=dtb_offset,
+            board_name=board_name,
+            cmdline=cmdline,
+            kernel_image_name=kname,
+            kernel_bytes=kernel_bytes,
+            ramdisk_bytes=ramdisk_bytes,
+            recovery_dtbo_bytes=recovery_dtbo_bytes,
+            dtb_bytes=dtb_bytes,
+        )
+
+    return None
+
+
+def extract_ramdisk_hardware_assets(
+    aboot: Optional[AndroidBootHeader],
+    dt_dir: Path,
+    dump_dir: Path,
+    disp: DisplayInfo,
+    flavor: str,
+) -> List[str]:
+    """
+    Extract hardware assets embedded inside a recovery/boot image ramdisk (BOOTMODE=0 dumps):
+      - lib/modules/** (when vendor_dlkm/modules has no .ko files)
+      - vendor/firmware_mnt/**, vendor/firmware/**, lib/firmware/**
+      - top-level ueventd.rc and init.recovery.*.rc (skipping service.rc and AERA usb.rc)
+    Also recovers backlight_path from extracted init.recovery.*.rc when display.txt lacked a valid node.
+    Returns list of extracted .ko basenames (ordered by modules.load.recovery if present).
+    """
+    if aboot is None or not aboot.ramdisk_bytes:
+        return []
+
+    cpio = _decompress_ramdisk(aboot.ramdisk_bytes)
+    if not cpio:
+        return []
+
+    ko_src_dir = dump_dir / "vendor_dlkm" / "modules"
+    has_dumped_kos = ko_src_dir.is_dir() and any(
+        p.is_file() and re.search(r"\.ko(\.[a-z0-9]+)*$", p.name)
+        for p in ko_src_dir.iterdir()
+    )
+    extract_mods = not has_dumped_kos
+
+    rec_root = dt_dir / "recovery" / "root"
+    rec_root.mkdir(parents=True, exist_ok=True)
+    extracted_kos: List[str] = []
+    mod_load_text = ""
+    init_rc_texts: List[str] = []
+
+    fw_prefixes = ("vendor/firmware_mnt/", "vendor/firmware/", "lib/firmware/")
+    mod_meta_names = {
+        "modules.load.recovery",
+        "modules.load",
+        "modules.dep",
+        "modules.alias",
+        "modules.softdep",
+        "modules.blocklist",
+    }
+
+    pos = 0
+    clen = len(cpio)
+    while pos + 110 <= clen and cpio[pos : pos + 6] in (b"070701", b"070702"):
+        try:
+            mode = int(cpio[pos + 14 : pos + 22], 16)
+            filesize = int(cpio[pos + 54 : pos + 62], 16)
+            namesize = int(cpio[pos + 94 : pos + 102], 16)
+        except ValueError:
+            break
+        raw_name = cpio[pos + 110 : pos + 110 + max(0, namesize - 1)].decode("utf-8", errors="replace")
+        data_start = (pos + 110 + namesize + 3) & ~3
+        pos = (data_start + filesize + 3) & ~3
+        if raw_name == "TRAILER!!!":
+            break
+        # Normalize leading ./ or /
+        name = raw_name.lstrip("/")
+        while name.startswith("./"):
+            name = name[2:]
+        if not name or name == ".":
+            continue
+        # Extract regular files only (S_IFREG = 0o100000)
+        if (mode & 0o170000) != 0o100000:
+            continue
+        if data_start + filesize > clen:
+            break
+
+        should_extract = False
+        is_ko = False
+        is_init_rc = False
+
+        if extract_mods and name.startswith("lib/modules/"):
+            base = Path(name).name
+            if re.search(r"\.ko(\.[a-z0-9]+)*$", base) or base in mod_meta_names:
+                should_extract = True
+                is_ko = bool(re.search(r"\.ko(\.[a-z0-9]+)*$", base))
+        elif name.startswith(fw_prefixes):
+            should_extract = True
+        elif "/" not in name and (name == "ueventd.rc" or (name.startswith("init.recovery.") and name.endswith(".rc"))):
+            if name == "init.recovery.service.rc":
+                continue
+            if flavor == "aera" and name == "init.recovery.usb.rc":
+                continue
+            should_extract = True
+            is_init_rc = name.startswith("init.recovery.")
+
+        if not should_extract:
+            continue
+
+        target = rec_root / name
+        if not _is_within_directory(rec_root, target):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = cpio[data_start : data_start + filesize]
+        target.write_bytes(payload)
+
+        if is_ko:
+            extracted_kos.append(Path(name).name)
+        elif name == "lib/modules/modules.load.recovery":
+            mod_load_text = payload.decode("utf-8", errors="replace")
+        elif is_init_rc:
+            init_rc_texts.append(payload.decode("utf-8", errors="replace"))
+
+    if not disp.backlight_path and init_rc_texts:
+        bl_re = re.compile(r"write\s+(/sys/class/backlight/[^\s]+/brightness)\s+(\d+)")
+        for txt in init_rc_texts:
+            m = bl_re.search(txt)
+            if m:
+                disp.backlight_path = m.group(1).strip()
+                val = int(m.group(2))
+                disp.max_brightness = 255 if val <= 128 else max(511, val * 3)
+                print(
+                    f"[forge] Recovered backlight from ramdisk init rc: {disp.backlight_path} "
+                    f"(estimated max_brightness={disp.max_brightness})"
+                )
+                break
+
+    if extracted_kos:
+        print(f"[forge] Extracted {len(extracted_kos)} .ko module(s) from ramdisk into recovery/root/lib/modules/.")
+        if mod_load_text:
+            ko_set = set(extracted_kos)
+            ordered: List[str] = []
+            seen: Set[str] = set()
+            for line in mod_load_text.splitlines():
+                mname = Path(line.strip()).name
+                if mname in ko_set and mname not in seen:
+                    ordered.append(mname)
+                    seen.add(mname)
+            for mname in sorted(extracted_kos):
+                if mname not in seen:
+                    ordered.append(mname)
+            return ordered
+        return sorted(extracted_kos)
+
+    return []
+
+
 def parse_hardware_extras(dump_dir: Path) -> Dict[str, str]:
     """Read optional system_info/hardware_extras.txt emitted by dump_recovery.sh v1.3+."""
     res: Dict[str, str] = {}
@@ -371,6 +656,7 @@ def sanitize_recovery_fstab(
     ]
 
     seen_mounts = set()
+    seen_mount_fstypes: Set[Tuple[str, str]] = set()
     by_name = layout.by_name_dir or "/dev/block/by-name"
     slot_flag = ";slotselect" if dev.is_ab else ""
 
@@ -380,7 +666,7 @@ def sanitize_recovery_fstab(
             continue
         if mnt.startswith("/devices/"):
             continue
-        if mnt in seen_mounts:
+        if (mnt, e.fs_type) in seen_mount_fstypes:
             continue
 
         fs_flags = e.fs_mgr_flags
@@ -426,6 +712,7 @@ def sanitize_recovery_fstab(
             "/mnt/vendor/persist",
         ):
             seen_mounts.add(mnt)
+            seen_mount_fstypes.add((mnt, e.fs_type))
             rec_lines.append(
                 f"{e.src:<48} {mnt:<22} {e.fs_type:<7} {e.mnt_flags:<43} {','.join(clean_flags)}"
             )
@@ -519,6 +806,8 @@ def generate_fallback_skeleton(
     flavor: str = "twrp",
     vboot_hdr: Optional[VendorBootHeader] = None,
     vkb_hdr: Optional[VendorBootHeader] = None,
+    aboot_hdr: Optional[AndroidBootHeader] = None,
+    props: Optional[Dict[str, str]] = None,
 ) -> None:
     """Create a complete TWRP/AERA-compatible device tree skeleton when twrpdtgen is skipped or fails."""
     dt_dir.mkdir(parents=True, exist_ok=True)
@@ -534,12 +823,27 @@ def generate_fallback_skeleton(
         if src_img.is_file():
             shutil.copy2(src_img, prebuilt_dir / img_name)
 
+    has_prebuilt_kernel = False
+    has_aboot_dtb = False
+    has_aboot_rec_dtbo = False
+    if aboot_hdr and aboot_hdr.kernel_bytes:
+        (prebuilt_dir / aboot_hdr.kernel_image_name).write_bytes(aboot_hdr.kernel_bytes)
+        has_prebuilt_kernel = True
+    if aboot_hdr and aboot_hdr.dtb_bytes:
+        dtb_dir = prebuilt_dir / "dtb"
+        dtb_dir.mkdir(parents=True, exist_ok=True)
+        (dtb_dir / "dtb.dtb").write_bytes(aboot_hdr.dtb_bytes)
+        has_aboot_dtb = True
+    if aboot_hdr and aboot_hdr.recovery_dtbo_bytes and build_target == "recovery":
+        (prebuilt_dir / "recovery_dtbo").write_bytes(aboot_hdr.recovery_dtbo_bytes)
+        has_aboot_rec_dtbo = True
+
     # Extract DTB / bootconfig from parsed vendor_boot (or vendor_kernel_boot) headers if available
     has_vboot_dtb = False
-    if vboot_hdr and vboot_hdr.dtb_bytes:
+    if vboot_hdr and vboot_hdr.dtb_bytes and not has_aboot_dtb:
         (prebuilt_dir / "dtb.img").write_bytes(vboot_hdr.dtb_bytes)
         has_vboot_dtb = True
-    elif vkb_hdr and vkb_hdr.dtb_bytes and not (prebuilt_dir / "dtb.img").is_file():
+    elif vkb_hdr and vkb_hdr.dtb_bytes and not (prebuilt_dir / "dtb.img").is_file() and not has_aboot_dtb:
         # Store vendor_kernel_boot DTB for reference; vendor_boot itself has DTB_SZ=0
         (prebuilt_dir / "vendor_kernel_dtb.img").write_bytes(vkb_hdr.dtb_bytes)
 
@@ -632,10 +936,9 @@ PRODUCT_PACKAGES += \\
     base_arch_mk = "core_64_bit_only.mk" if is_64_only else ("core_64_bit.mk" if is_64 else "full_base_telephony.mk")
     extra_inherits = ""
     if flavor == "aera":
-        extra_inherits = (
-            "$(call inherit-product, $(SRC_TARGET_DIR)/product/virtual_ab_ota/compression.mk)\n"
-            "$(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)\n"
-        )
+        if dev.virtual_ab:
+            extra_inherits += "$(call inherit-product, $(SRC_TARGET_DIR)/product/virtual_ab_ota/compression.mk)\n"
+        extra_inherits += "$(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)\n"
 
     fp_block = ""
     if dev.fingerprint:
@@ -661,8 +964,12 @@ PRODUCT_MANUFACTURER := {dev.vendor}
     rec_sz = layout.partitions.get(f"recovery{dev.slot_suffix}", layout.partitions.get("recovery", 100663296))
     vboot_sz = layout.partitions.get(f"vendor_boot{dev.slot_suffix}", layout.partitions.get("vendor_boot", 67108864))
 
-    pagesize = vboot_hdr.page_size if vboot_hdr else 4096
-    hdr_ver = vboot_hdr.header_version if vboot_hdr else (4 if dev.is_gki else 3)
+    if has_prebuilt_kernel and aboot_hdr is not None:
+        pagesize = aboot_hdr.page_size
+        hdr_ver = aboot_hdr.header_version
+    else:
+        pagesize = vboot_hdr.page_size if vboot_hdr else 4096
+        hdr_ver = vboot_hdr.header_version if vboot_hdr else (4 if dev.is_gki else 3)
     flash_blk = pagesize * 64
 
     rec_target_flags = ""
@@ -678,20 +985,74 @@ PRODUCT_MANUFACTURER := {dev.vendor}
     else:
         rec_target_flags = f"BOARD_RECOVERYIMAGE_PARTITION_SIZE := {rec_sz}"
 
+    kernel_lines: List[str] = []
+    if has_prebuilt_kernel and aboot_hdr is not None:
+        kernel_lines.extend(
+            [
+                f"TARGET_KERNEL_ARCH := {arch}",
+                f"BOARD_KERNEL_IMAGE_NAME := {aboot_hdr.kernel_image_name}",
+                "TARGET_FORCE_PREBUILT_KERNEL := true",
+                f"TARGET_PREBUILT_KERNEL := $(DEVICE_PATH)/prebuilt/{aboot_hdr.kernel_image_name}",
+            ]
+        )
+        if aboot_hdr.header_version <= 2:
+            kernel_lines.extend(
+                [
+                    f"BOARD_KERNEL_BASE := 0x{aboot_hdr.base:08x}",
+                    f"BOARD_KERNEL_OFFSET := 0x{aboot_hdr.kernel_offset:08x}",
+                    f"BOARD_RAMDISK_OFFSET := 0x{aboot_hdr.ramdisk_offset:08x}",
+                    f"BOARD_KERNEL_SECOND_OFFSET := 0x{aboot_hdr.second_offset:08x}",
+                    f"BOARD_KERNEL_TAGS_OFFSET := 0x{aboot_hdr.tags_offset:08x}",
+                    "BOARD_MKBOOTIMG_ARGS += --kernel_offset $(BOARD_KERNEL_OFFSET) "
+                    "--ramdisk_offset $(BOARD_RAMDISK_OFFSET) "
+                    "--tags_offset $(BOARD_KERNEL_TAGS_OFFSET) "
+                    "--second_offset $(BOARD_KERNEL_SECOND_OFFSET)",
+                ]
+            )
+            if aboot_hdr.header_version == 2 and has_aboot_dtb:
+                kernel_lines.append(f"BOARD_DTB_OFFSET := 0x{aboot_hdr.dtb_offset:08x}")
+                kernel_lines.append("BOARD_MKBOOTIMG_ARGS += --dtb_offset $(BOARD_DTB_OFFSET)")
+            clean_board = re.sub(r"[^A-Za-z0-9_.-]+", "", aboot_hdr.board_name)
+            if clean_board:
+                kernel_lines.append(f"BOARD_MKBOOTIMG_ARGS += --board {clean_board}")
+    else:
+        kernel_lines.append("TARGET_NO_KERNEL := true")
+    kernel_block = "\n".join(kernel_lines)
+
     dtb_block = ""
-    if has_vboot_dtb:
+    if has_aboot_dtb:
+        dtb_block = (
+            "BOARD_INCLUDE_DTB_IN_BOOTIMG := true\n"
+            "BOARD_PREBUILT_DTBIMAGE_DIR := $(DEVICE_PATH)/prebuilt/dtb\n"
+        )
+    elif has_vboot_dtb:
         dtb_block = (
             "TARGET_PREBUILT_DTB := $(DEVICE_PATH)/prebuilt/dtb.img\n"
             "BOARD_MKBOOTIMG_ARGS += --dtb $(TARGET_PREBUILT_DTB)\n"
         )
 
+    rec_dtbo_block = ""
+    if has_aboot_rec_dtbo:
+        rec_dtbo_block = (
+            "BOARD_INCLUDE_RECOVERY_DTBO := true\n"
+            "BOARD_PREBUILT_RECOVERY_DTBOIMAGE := $(DEVICE_PATH)/prebuilt/recovery_dtbo\n"
+        )
+
+    raw_cmdline = (aboot_hdr.cmdline if aboot_hdr and aboot_hdr.cmdline else "") or (
+        vboot_hdr.cmdline if vboot_hdr and vboot_hdr.cmdline else ""
+    )
     cmdline_block = ""
-    if vboot_hdr and vboot_hdr.cmdline:
+    if raw_cmdline:
         # Strip quoted key="val with spaces" tokens (e.g. dyndbg="...") that break Make/mkbootimg shell quoting
-        clean_cmd = re.sub(r'\S+="[^"]*"', "", vboot_hdr.cmdline)
+        clean_cmd = re.sub(r'\S+="[^"]*"', "", raw_cmdline)
         clean_cmd = re.sub(r"\s+", " ", clean_cmd).strip()
         if clean_cmd:
             cmdline_block = f"BOARD_KERNEL_CMDLINE := {clean_cmd}\n"
+
+    is_qcom = (props or {}).get("ro.hardware") == "qcom" or (
+        "androidboot.hardware=qcom" in raw_cmdline
+    )
+    qcom_block = "BOARD_USES_QCOM_HARDWARE := true\n" if is_qcom else ""
 
     super_block = ""
     if layout.dynamic_partitions and layout.super_size > 0:
@@ -703,6 +1064,16 @@ BOARD_SUPER_PARTITION_GROUPS := {layout.super_group_name}
 BOARD_{gname}_SIZE := {layout.super_group_size}
 BOARD_{gname}_PARTITION_LIST := {lp_list}
 """
+
+    avb_extra = ""
+    if not dev.is_ab and build_target == "recovery":
+        avb_extra = (
+            "BOARD_AVB_MAKE_VBMETA_IMAGE_ARGS += --flags 2\n"
+            "BOARD_AVB_RECOVERY_KEY_PATH := external/avb/test/data/testkey_rsa4096.pem\n"
+            "BOARD_AVB_RECOVERY_ALGORITHM := SHA256_RSA4096\n"
+            "BOARD_AVB_RECOVERY_ROLLBACK_INDEX := 1\n"
+            "BOARD_AVB_RECOVERY_ROLLBACK_INDEX_LOCATION := 1\n"
+        )
 
     second_arch_block = ""
     if is_64 and not is_64_only:
@@ -728,7 +1099,7 @@ TARGET_CPU_VARIANT := generic
 {second_arch_block}
 
 # Platform & Bootloader
-TARGET_BOARD_PLATFORM := {dev.platform}
+{qcom_block}TARGET_BOARD_PLATFORM := {dev.platform}
 TARGET_BOOTLOADER_BOARD_NAME := {dev.bootloader_board}
 TARGET_NO_BOOTLOADER := true
 
@@ -736,8 +1107,8 @@ TARGET_NO_BOOTLOADER := true
 BOARD_KERNEL_PAGESIZE := {pagesize}
 BOARD_BOOT_HEADER_VERSION := {hdr_ver}
 BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION)
-TARGET_NO_KERNEL := true
-{cmdline_block}{dtb_block}
+{kernel_block}
+{cmdline_block}{dtb_block}{rec_dtbo_block}
 # Partitions
 BOARD_FLASH_BLOCK_SIZE := {flash_blk}
 BOARD_BOOTIMAGE_PARTITION_SIZE := {boot_sz}
@@ -751,7 +1122,7 @@ TARGET_USERIMAGES_USE_F2FS := true
 {super_block}
 # Verified Boot
 BOARD_AVB_ENABLE := true
-
+{avb_extra}
 # Recovery fstab
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/system/etc/recovery.fstab
 """,
@@ -771,12 +1142,14 @@ def patch_recovery_tree(
     build_target: str,
     props: Optional[Dict[str, str]] = None,
     enable_fbe: bool = False,
+    aboot_hdr: Optional[AndroidBootHeader] = None,
 ) -> Tuple[int, List[str]]:
     """
     Apply ANI-DeviceTree-Forge patches to the generated recovery device tree:
       - Inject real live recovery.fstab + twrp.flags
       - Inject topologically ordered GKI touch/display .ko kernel modules + init rc
-      - Append display geometry, backlight, flavor (TWRP/OrangeFox/PBRP) flags
+        (or preserve /lib/modules/* from BOOTMODE=0 recovery/boot ramdisks)
+      - Append display geometry, backlight, flavor (TWRP/OrangeFox/PBRP/AERA) flags
     Returns (ko_count, ordered_ko_names).
     """
     etc_dir = dt_dir / "recovery" / "root" / "system" / "etc"
@@ -793,6 +1166,9 @@ def patch_recovery_tree(
     (etc_dir / "twrp.flags").write_text(twrp_flags_text, encoding="utf-8")
     # Also keep legacy root copy if twrpdtgen references $(DEVICE_PATH)/recovery.fstab
     (dt_dir / "recovery.fstab").write_text(rec_fstab_text, encoding="utf-8")
+
+    # 1b. Extract embedded modules, firmware & init.recovery.*.rc from ANDROID! ramdisk (BOOTMODE=0)
+    ramdisk_ko_names = extract_ramdisk_hardware_assets(aboot_hdr, dt_dir, dump_dir, disp, flavor)
 
     # 2. Inject GKI Touch, Display & Wi-Fi .ko modules (deduplicating first-stage vendor_kernel_boot modules!)
     first_stage_mods = extract_first_stage_modules(dump_dir / "images" / "vendor_kernel_boot.img")
@@ -930,8 +1306,8 @@ def patch_recovery_tree(
             amk = dt_dir / "Android.mk"
             if amk.is_file():
                 amk.unlink()
-            if not (dt_dir / "Android.bp").is_file():
-                (dt_dir / "Android.bp").write_text("soong_namespace {\n}\n", encoding="utf-8")
+        if not (dt_dir / "Android.bp").is_file():
+            (dt_dir / "Android.bp").write_text("soong_namespace {\n}\n", encoding="utf-8")
 
         # AERA UI uses a 1080-wide reference space scaled by 4/3 to its native 1440-wide canvas.
         # Setting AERA_SCREEN_W to physical 1440 would upscale the canvas to 1920x4160 (tiny + slow!).
@@ -965,6 +1341,10 @@ def patch_recovery_tree(
             "# Bundle AERA prebuilt busybox (required for Wi-Fi connection test ping + HTTPS wget in Plugin Store / Updater / Fonts)",
             "AERA_USE_BUSYBOX_BINARY := 1",
         ]
+        if aboot_hdr and aboot_hdr.kernel_bytes:
+            aera_mk_lines.append("AERA_FORCE_PREBUILT_KERNEL := 1")
+        if dev.vendor == "samsung":
+            aera_mk_lines.append("AERA_SAMSUNG_DEVICE := 1")
         if dev.first_api_level >= 33:
             aera_mk_lines.append("AERA_USE_AIDL_BOOT_CONTROL := 1")
         if data_is_f2fs:
@@ -987,6 +1367,7 @@ def patch_recovery_tree(
         )
 
         # Also emit AERA vendorsetup.sh so standalone local builds enable prebuilt busybox & AERA flags
+        by_name = layout.by_name_dir or "/dev/block/by-name"
         aera_vsetup_lines = [
             f"# Auto-generated AERA Recovery environment variables for {dev.vendor}/{dev.codename} by ANI-DeviceTree-Forge",
             f'export AERA_MAINTAINER="{maintainer}"',
@@ -996,6 +1377,14 @@ def patch_recovery_tree(
             "export AERA_BUILD_TYPE=Beta",
             "export AERA_VANILLA_BUILD=1",
         ]
+        if dev.vendor == "samsung":
+            aera_vsetup_lines.append("export AERA_SAMSUNG_DEVICE=1")
+        if not dev.is_ab and build_target == "recovery":
+            aera_vsetup_lines.append(f'export AERA_RECOVERY_INSTALL_PARTITION="{by_name}/recovery"')
+            aera_vsetup_lines.append(f'export AERA_RECOVERY_BOOT_PARTITION="{by_name}/boot"')
+            if layout.dynamic_partitions:
+                aera_vsetup_lines.append('export AERA_RECOVERY_SYSTEM_PARTITION="/dev/block/mapper/system"')
+                aera_vsetup_lines.append('export AERA_RECOVERY_VENDOR_PARTITION="/dev/block/mapper/vendor"')
         if build_target == "vendorboot":
             aera_vsetup_lines.append("export AERA_VENDOR_BOOT_RECOVERY=1")
         (dt_dir / "vendorsetup.sh").write_text(
@@ -1352,13 +1741,28 @@ void* dlopen(const char* filename, int flags) {
 #   - Leaves 0 dynamic-partition-backed mounts open so ZIP flashing & Super unmap succeed cleanly!
 
 SLOT="$(getprop ro.boot.slot_suffix)"
-[ -z "$SLOT" ] && SLOT="_a"
 
-# Ensure logical vendor & vendor_dlkm partitions are mapped temporarily for RAM staging
-if [ -x /system/bin/lptools ]; then
-    [ -e "/dev/block/mapper/vendor${{SLOT}}" ] || /system/bin/lptools map "vendor${{SLOT}}" >/dev/null 2>&1 || true
-    [ -e "/dev/block/mapper/vendor_dlkm${{SLOT}}" ] || /system/bin/lptools map "vendor_dlkm${{SLOT}}" >/dev/null 2>&1 || true
-fi
+# Ensure logical vendor & vendor_dlkm partitions are mapped temporarily for RAM staging (supports A/B & non-A/B)
+VEND_DEV=""
+for cand in ${{SLOT:+"vendor${{SLOT}}"}} vendor vendor_a; do
+    if [ ! -e "/dev/block/mapper/$cand" ] && [ -x /system/bin/lptools ]; then
+        /system/bin/lptools map "$cand" >/dev/null 2>&1 || true
+    fi
+    if [ -e "/dev/block/mapper/$cand" ]; then
+        VEND_DEV="/dev/block/mapper/$cand"
+        break
+    fi
+done
+VDLKM_DEV=""
+for cand in ${{SLOT:+"vendor_dlkm${{SLOT}}"}} vendor_dlkm vendor_dlkm_a; do
+    if [ ! -e "/dev/block/mapper/$cand" ] && [ -x /system/bin/lptools ]; then
+        /system/bin/lptools map "$cand" >/dev/null 2>&1 || true
+    fi
+    if [ -e "/dev/block/mapper/$cand" ]; then
+        VDLKM_DEV="/dev/block/mapper/$cand"
+        break
+    fi
+done
 
 VSRC="/tmp/vend_src"
 DSRC="/tmp/vdlkm_src"
@@ -1369,11 +1773,11 @@ mkdir -p "$VSRC" "$DSRC" "$VRAM/bin/hw" "$VRAM/lib64/egl" "$VRAM/lib64/hw" \
 
 VEND_MOUNTED=0
 VDLKM_MOUNTED=0
-if [ -e "/dev/block/mapper/vendor${{SLOT}}" ] && ! grep -q " $VSRC " /proc/mounts; then
-    mount -o ro "/dev/block/mapper/vendor${{SLOT}}" "$VSRC" 2>/dev/null && VEND_MOUNTED=1
+if [ -n "$VEND_DEV" ] && ! grep -q " $VSRC " /proc/mounts; then
+    mount -o ro "$VEND_DEV" "$VSRC" 2>/dev/null && VEND_MOUNTED=1
 fi
-if [ -e "/dev/block/mapper/vendor_dlkm${{SLOT}}" ] && ! grep -q " $DSRC " /proc/mounts; then
-    mount -o ro "/dev/block/mapper/vendor_dlkm${{SLOT}}" "$DSRC" 2>/dev/null && VDLKM_MOUNTED=1
+if [ -n "$VDLKM_DEV" ] && ! grep -q " $DSRC " /proc/mounts; then
+    mount -o ro "$VDLKM_DEV" "$DSRC" 2>/dev/null && VDLKM_MOUNTED=1
 fi
 
 # 1. Stage GPU firmware into RAM (/vendor/firmware) BEFORE loading GPU kernel modules / starting AeraGpu
@@ -1841,12 +2245,25 @@ on property:sys.usb.controller=dummy_udc.0
             "\n".join(hw_rc_lines) + "\n",
             encoding="utf-8",
         )
-        if dev.platform and dev.platform != dev.codename and dev.platform != "unknown":
-            (rec_root / f"init.recovery.{dev.platform}.rc").write_text(
-                f"# Platform fallback stub when kernel sets ro.hardware={dev.platform}\n"
-                f"import /init.recovery.{dev.codename}.rc\n",
-                encoding="utf-8",
-            )
+        ro_hw = ((props or {}).get("ro.hardware") or (props or {}).get("ro.boot.hardware") or "").strip()
+        if not ro_hw and aboot_hdr and aboot_hdr.cmdline:
+            m_hw = re.search(r"androidboot\.hardware=([A-Za-z0-9_.-]+)", aboot_hdr.cmdline)
+            if m_hw:
+                ro_hw = m_hw.group(1).strip()
+        imp_line = f"import /init.recovery.{dev.codename}.rc"
+        for hw_name in sorted({dev.platform, ro_hw}):
+            if hw_name and hw_name not in ("unknown", dev.codename):
+                hw_rc_file = rec_root / f"init.recovery.{hw_name}.rc"
+                if hw_rc_file.is_file():
+                    existing_hw_rc = hw_rc_file.read_text(encoding="utf-8", errors="replace")
+                    if imp_line not in existing_hw_rc:
+                        hw_rc_file.write_text(f"{imp_line}\n\n{existing_hw_rc}", encoding="utf-8")
+                else:
+                    hw_rc_file.write_text(
+                        f"# Hardware fallback stub when kernel sets ro.hardware={hw_name}\n"
+                        f"{imp_line}\n",
+                        encoding="utf-8",
+                    )
 
         patch_lines.extend(
             [
@@ -1999,6 +2416,10 @@ PRODUCT_NAME := pb_{dev.codename}
                 encoding="utf-8",
             )
 
+    if dev.vendor == "samsung":
+        patch_lines.append("TW_HAS_DOWNLOAD_MODE := true")
+        patch_lines.append("TW_NO_REBOOT_BOOTLOADER := true")
+
     bc_path.write_text(existing_bc + "\n".join(patch_lines) + "\n", encoding="utf-8")
 
     # Normalize AndroidProducts.mk to ensure twrp_<codename>.mk is registered cleanly
@@ -2009,7 +2430,9 @@ PRODUCT_NAME := pb_{dev.codename}
             ap_txt += f"\nPRODUCT_MAKEFILES += $(LOCAL_DIR)/pb_{dev.codename}.mk\n"
             ap_path.write_text(ap_txt, encoding="utf-8")
 
-    return len(ordered_names), ordered_names
+    if ordered_names:
+        return len(ordered_names), ordered_names
+    return len(ramdisk_ko_names), ramdisk_ko_names
 
 
 def detect_makefile_name(dt_dir: Path, dev: DeviceIdentity, flavor: str) -> str:
@@ -2099,6 +2522,7 @@ def main() -> None:
         primary_img, build_target = detect_primary_image(dump_dir, manifest, dev)
         vboot_hdr = parse_vendor_boot_header(dump_dir / "images" / "vendor_boot.img")
         vkb_hdr = parse_vendor_boot_header(dump_dir / "images" / "vendor_kernel_boot.img")
+        aboot_hdr = parse_android_boot_image(primary_img) if build_target in ("recovery", "boot") else None
         dt_rel = f"device/{dev.vendor}/{dev.codename}"
         dt_dir = Path(args.output_dir).resolve() / dt_rel
 
@@ -2117,15 +2541,23 @@ def main() -> None:
             and vkb_hdr is not None
         )
 
+        # Skip twrpdtgen for AERA 16.0 as well: twrpdtgen emits omni_<codename>.mk,
+        # legacy BOARD_BOOTIMG_HEADER_VERSION, hardcoded 9 GB super sizes, and /system/etc/init/*.rc copies.
+        use_native = split_vboot_v4 or args.recovery_flavor == "aera"
         used_twrpdtgen = False
-        if primary_img is not None and not args.skip_twrpdtgen and not split_vboot_v4:
+        if primary_img is not None and not args.skip_twrpdtgen and not use_native:
             gen_dir = run_twrpdtgen(primary_img, tmp_path / "twrpdtgen_out")
             if gen_dir is not None and gen_dir.is_dir():
                 shutil.copytree(gen_dir, dt_dir, dirs_exist_ok=True)
                 used_twrpdtgen = True
 
         if not used_twrpdtgen:
-            reason = "split vendor_boot v4 + vendor_kernel_boot layout" if split_vboot_v4 else "fallback skeleton"
+            if split_vboot_v4:
+                reason = "split vendor_boot v4 + vendor_kernel_boot layout"
+            elif args.recovery_flavor == "aera":
+                reason = "native AERA 16.0 generator"
+            else:
+                reason = "fallback skeleton"
             print(f"[forge] Building clean recovery tree ({reason}) for {dt_rel} (target: {build_target}image)...")
             generate_fallback_skeleton(
                 dt_dir,
@@ -2137,6 +2569,8 @@ def main() -> None:
                 flavor=args.recovery_flavor,
                 vboot_hdr=vboot_hdr,
                 vkb_hdr=vkb_hdr,
+                aboot_hdr=aboot_hdr,
+                props=props,
             )
 
         ko_count, ko_names = patch_recovery_tree(
@@ -2151,6 +2585,7 @@ def main() -> None:
             build_target=build_target,
             props=props,
             enable_fbe=args.enable_fbe,
+            aboot_hdr=aboot_hdr,
         )
 
         makefile_name = detect_makefile_name(dt_dir, dev, args.recovery_flavor)
