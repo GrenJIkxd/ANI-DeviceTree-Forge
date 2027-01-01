@@ -759,6 +759,7 @@ class TestForgeGenerators(unittest.TestCase):
                 "[ro.product.vendor.device]: [tabs8test]\n"
                 "[ro.product.vendor.manufacturer]: [samsung]\n"
                 "[ro.product.build.version.release]: [16]\n"
+                "[ro.product.cpu.abilist32]: [armeabi-v7a,armeabi]\n"
                 "[ro.hardware]: [qcom]\n"
                 "[ro.boot.usbcontroller]: [a600000.dwc3]\n"
                 "[ro.product.first_api_level]: [10000]\n"
@@ -825,9 +826,11 @@ class TestForgeGenerators(unittest.TestCase):
             self.assertIn("PRODUCT_SHIPPING_API_LEVEL := 31", dev_mk)
 
             twrp_mk = (dt / "twrp_tabs8test.mk").read_text(encoding="utf-8")
+            self.assertIn("core_64_bit_only.mk", twrp_mk)
             self.assertNotIn("virtual_ab_ota/compression.mk", twrp_mk)
 
             bc = (dt / "BoardConfig.mk").read_text(encoding="utf-8")
+            self.assertNotIn("TARGET_2ND_ARCH", bc)
             self.assertIn("BOARD_BOOT_HEADER_VERSION := 2", bc)
             self.assertIn("BOARD_KERNEL_IMAGE_NAME := Image.gz", bc)
             self.assertIn("--board SRPUI09A009", bc)

@@ -812,7 +812,9 @@ def generate_fallback_skeleton(
     """Create a complete TWRP/AERA-compatible device tree skeleton when twrpdtgen is skipped or fails."""
     dt_dir.mkdir(parents=True, exist_ok=True)
     is_64 = "64" in dev.arch
-    is_64_only = is_64 and len(dev.abi32) == 0
+    # Recovery runs strictly 64-bit userspace on arm64 kernels; omitting 32-bit TARGET_2ND_ARCH
+    # halves AOSP 16 Soong graph memory on 15 GiB GitHub runners (matches official AERA trees).
+    is_64_only = is_64 and (flavor == "aera" or len(dev.abi32) == 0)
     arch = "arm64" if is_64 else "arm"
 
     # Copy any dumped prebuilt images into prebuilt/

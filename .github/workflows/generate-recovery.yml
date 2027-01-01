@@ -256,10 +256,10 @@ jobs:
           sudo apt-get clean
           df -h
 
-      - name: Configure 12 GB Swap Space
+      - name: Configure 16 GB Swap Space
         run: |
           sudo swapoff -a || true
-          sudo fallocate -l 12G /mnt/forge_swapfile
+          sudo fallocate -l 16G /mnt/forge_swapfile
           sudo chmod 600 /mnt/forge_swapfile
           sudo mkswap /mnt/forge_swapfile
           sudo swapon /mnt/forge_swapfile
@@ -381,9 +381,9 @@ jobs:
           [ "$TARGET_OVERRIDE" != "auto" ] && TARGET="$TARGET_OVERRIDE"
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
 
-          # Keep Soong's Go heap bounded on 16 GB GitHub runners
-          export GOGC=40
-          export GOMEMLIMIT=11GiB
+          # Keep Soong's Go heap bounded on 15-16 GB GitHub runners
+          export GOGC=30
+          export GOMEMLIMIT=10GiB
 
           if [ "$ENABLE_CCACHE" = "true" ]; then
             export CCACHE_DIR="$SRC_DIR/out/ccache"
@@ -512,10 +512,6 @@ jobs:
             lunch "${MAKEFILE_NAME}-bp2a-eng" || lunch "${MAKEFILE_NAME}-eng"
           else
             lunch "${MAKEFILE_NAME}-eng"
-          fi
-          if [ -n "$EXTRA_MKA_TARGETS" ]; then
-            echo "[forge] Pre-building recovery helper targets: $EXTRA_MKA_TARGETS"
-            mka $EXTRA_MKA_TARGETS -j$(nproc --all)
           fi
           mka adbd $EXTRA_MKA_TARGETS "${TARGET}image" -j$(nproc --all)
 
