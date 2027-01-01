@@ -1,0 +1,29 @@
+# Generated & live-patched by ANI-DeviceTree-Forge
+# Device: samsung SM-X700 (gts8wifi) | Layout: A-only
+# Goal: Boot + Touch + ADB + OTG/SD + Flashing.
+# NOTE: FBE /data decryption flags are preserved as comments below for manual bringup.
+#
+# <src>                                         <mnt_point>            <type>  <mnt_flags>                                 <fs_mgr_flags>
+system                                           /system                f2fs    ro                                          wait,logical,first_stage_mount
+system                                           /system                ext4    ro                                          wait,logical,first_stage_mount
+system                                           /system                erofs   ro                                          wait,logical,first_stage_mount
+vendor                                           /vendor                f2fs    ro                                          wait,logical,first_stage_mount
+vendor                                           /vendor                ext4    ro                                          wait,logical,first_stage_mount
+vendor                                           /vendor                erofs   ro                                          wait,logical,first_stage_mount
+product                                          /product               f2fs    ro                                          wait,logical,first_stage_mount
+product                                          /product               ext4    ro                                          wait,logical,first_stage_mount
+product                                          /product               erofs   ro                                          wait,logical,first_stage_mount
+odm                                              /odm                   f2fs    ro                                          wait,logical,first_stage_mount
+odm                                              /odm                   ext4    ro                                          wait,logical,first_stage_mount
+odm                                              /odm                   erofs   ro                                          wait,logical,first_stage_mount
+system_ext                                       /system_ext            f2fs    ro                                          wait,logical,first_stage_mount
+system_ext                                       /system_ext            ext4    ro                                          wait,logical,first_stage_mount
+system_ext                                       /system_ext            erofs   ro                                          wait,logical,first_stage_mount
+vendor_dlkm                                      /vendor_dlkm           f2fs    ro                                          wait,logical,first_stage_mount
+vendor_dlkm                                      /vendor_dlkm           ext4    ro                                          wait,logical,first_stage_mount
+vendor_dlkm                                      /vendor_dlkm           erofs   ro                                          wait,logical,first_stage_mount
+/dev/block/bootdevice/by-name/metadata           /metadata              ext4    defaults                                    wait,first_stage_mount,formattable
+# [FBE stock flags for /data]: encryptable=footer
+/dev/block/bootdevice/by-name/userdata           /data                  f2fs    noatime,nosuid,nodev,discard,usrquota,grpquota,fsync_mode=nobarrier,reserve_root=32768,resgid=5678 wait,length=-16384,fscompress
+/dev/block/bootdevice/by-name/cache              /cache                 ext4    defaults                                    recoveryonly
+/dev/block/bootdevice/by-name/misc               /misc                  emmc    defaults                                    recoveryonly

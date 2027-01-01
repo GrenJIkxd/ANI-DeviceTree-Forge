@@ -1,0 +1,38 @@
+# Auto-generated hardware recovery init for samsung SM-X700 (gts8wifi)
+import /init.recovery.wifi.rc
+
+on init
+    setprop sys.usb.configfs 1
+    setprop sys.usb.controller a600000.dwc3
+    wait /sys/class/udc/a600000.dwc3 5
+    write /sys/class/udc/a600000.dwc3/device/../mode peripheral
+
+on post-fs
+    # Bring up RO-/vendor GPU (AeraGpu) & optional FBE HALs before recovery starts
+    exec u:r:recovery:s0 root root -- /system/bin/sh /system/bin/aera_vendor_hal_init.sh
+
+on boot
+    write /sys/class/udc/a600000.dwc3/device/../mode peripheral
+    start aera-usb-ensure
+
+# Re-trigger ConfigFS ADB once Type-C/UDC finishes binding if early on-fs adbd raced
+service aera-usb-ensure /system/bin/sh -c "sleep 5; s=$(getprop sys.usb.state); if [ x$s != xadb ] && [ x$s != xmtp,adb ]; then setprop sys.usb.config none; sleep 1; setprop sys.usb.config adb; fi"
+    disabled
+    oneshot
+    user root
+    group root
+    seclabel u:r:recovery:s0
+
+service recovery /system/bin/recovery
+    override
+    socket recovery stream 422 system system
+    setenv LD_PRELOAD /system/lib64/libaera_a17_compat.so
+    seclabel u:r:recovery:s0
+    user root
+
+service aera-allocator /tmp/vend/bin/hw/android.hardware.graphics.allocator-V2-service
+    disabled
+    user root
+    group root
+    setenv LD_LIBRARY_PATH /tmp/mlib:/tmp/vend/lib64:/tmp/vend/lib64/hw:/system/lib64
+    seclabel u:r:recovery:s0

@@ -1,0 +1,2 @@
+# Hardware fallback stub when kernel sets ro.hardware=taro
+import /init.recovery.gts8wifi.rc
